@@ -6,8 +6,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
-import android.os.Handler
-import android.os.Looper
 import android.os.PowerManager
 import android.os.Process
 import android.os.StatFs
@@ -55,9 +53,6 @@ object SpotDiagnostics {
     /** How this process was started, as seen by MainActivity's first intent. */
     @Volatile
     var launchSource: String? = null
-
-    @Volatile
-    private var webViewProbe: Map<String, Any?>? = null
 
     fun init(context: Context) {
         if (appContext == null) {
@@ -157,40 +152,6 @@ object SpotDiagnostics {
         }
     }
 
-    /**
-     * Creating a WebView fails when the provider is missing or being updated;
-     * a screen then can never open. Probed once per process, on the main
-     * thread, after the UI has settled.
-     */
-    fun scheduleWebViewProbe(context: Context, delayMs: Long = 8000L) {
-        if (webViewProbe != null) return
-        val appCtx = context.applicationContext
-        Handler(Looper.getMainLooper()).postDelayed({
-            if (webViewProbe != null) return@postDelayed
-            webViewProbe = try {
-                val started = SystemClock.elapsedRealtime()
-                val view = WebView(appCtx)
-                val userAgent = try {
-                    view.settings.userAgentString
-                } catch (_: Throwable) {
-                    null
-                }
-                view.destroy()
-                mapOf(
-                    "webview_can_create" to true,
-                    "webview_create_ms" to (SystemClock.elapsedRealtime() - started),
-                    "webview_user_agent" to userAgent,
-                )
-            } catch (error: Throwable) {
-                w(TAG, "WebView cannot be created", error)
-                mapOf(
-                    "webview_can_create" to false,
-                    "webview_error" to "${error.javaClass.simpleName}: ${error.message}",
-                )
-            }
-        }, delayMs)
-    }
-
     private fun packageVersion(pm: PackageManager, name: String): Map<String, Any?>? {
         return try {
             @Suppress("DEPRECATION")
@@ -250,7 +211,6 @@ object SpotDiagnostics {
         facts["abis"] = Build.SUPPORTED_ABIS?.toList()
         facts["build_id"] = Build.DISPLAY
         guard(facts, "webview") { webViewProvider(pm) }
-        webViewProbe?.let { facts.putAll(it) }
         guard(facts, "chrome") { packageVersion(pm, "com.android.chrome") }
         guard(facts, "storage") {
             val stat = StatFs(context.filesDir.absolutePath)

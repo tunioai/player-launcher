@@ -37,7 +37,6 @@ class MainActivity: AudioServiceActivity() {
         super.onCreate(savedInstanceState)
         
         handleAutoStart()
-        SpotDiagnostics.scheduleWebViewProbe(this)
     }
 
     private fun describeLaunch(intent: Intent?): String {
