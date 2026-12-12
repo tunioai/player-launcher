@@ -279,9 +279,15 @@ class ApiService {
         return;
       }
 
-      Logger.error(
-          '🚨 FAILOVER_REPORT: Server responded ${response.statusCode}: ${response.body}',
-          'ApiService');
+      // 429 is the server's per-link cooldown: expected, retried in a minute.
+      if (response.statusCode == 429) {
+        Logger.info(
+            '🚨 FAILOVER_REPORT: throttled by the server (429)', 'ApiService');
+      } else {
+        Logger.error(
+            '🚨 FAILOVER_REPORT: Server responded ${response.statusCode}: ${response.body}',
+            'ApiService');
+      }
       throw ApiError(
         message: 'Failed to deliver failover report',
         statusCode: response.statusCode,
@@ -290,6 +296,8 @@ class ApiService {
     } on TimeoutException catch (e) {
       Logger.error('🚨 FAILOVER_REPORT: Timeout after ${timeout.inSeconds}s',
           'ApiService', e);
+      rethrow;
+    } on ApiError {
       rethrow;
     } catch (e) {
       Logger.error('🚨 FAILOVER_REPORT: Unexpected error: $e', 'ApiService');
