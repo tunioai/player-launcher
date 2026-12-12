@@ -22,6 +22,7 @@ import '../services/failover_service.dart';
 import '../services/autostart_service.dart';
 import '../services/app_update_service.dart';
 import '../services/desktop_lifecycle_service.dart';
+import '../services/diagnostics/screen_open_watchdog.dart';
 import '../services/diagnostics/spot_diagnostics.dart';
 import '../services/screen_rotation.dart';
 import '../services/stream_type.dart';
@@ -112,7 +113,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   DateTime? _screenShownAt;
   DateTime? _screenLoadStartedAt;
   bool _screenLoadReported = false;
-  Timer? _screenOpenWatchdog;
+  late final ScreenOpenWatchdog _screenOpenWatchdog = ScreenOpenWatchdog(
+    timeout: _screenOpenTimeout,
+    isNativeScreenAlive: _isNativeScreenAlive,
+    isStillPending: () => mounted && _isVisualizerVisible,
+    onSlow: _onScreenOpenSlow,
+    onAbandoned: _onScreenOpenAbandoned,
+  );
   DateTime? _screenOpenFailedAt;
   StreamSubscription<ww.WebErrorStatus>? _windowsLoadErrorSubscription;
 
@@ -200,7 +207,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    _screenOpenWatchdog?.cancel();
+    _screenOpenWatchdog.forget();
     _windowsLoadErrorSubscription?.cancel();
     ScreenRotation.degrees.removeListener(_syncNativeVisualizerRotation);
     if (_isAndroid) {
@@ -388,7 +395,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       if (cause == 'url_changed') _nextOpenTrigger = 'config_change';
       if (!_isAndroid) _reportScreenClosed(cause);
     }
-    _screenOpenWatchdog?.cancel();
+    _screenOpenWatchdog.cancel();
     if (closeNative && _isAndroid && _isVisualizerVisible) {
       _visualizerChannel.invokeMethod('closeVisualizer', {'cause': cause});
     }
@@ -428,6 +435,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         _handleNativeScreenEvent(call.arguments);
         break;
       case 'visualizerReady':
+        _onNativeScreenUp();
         SpotDiagnostics.instance.report('screen_ready', {
           'url_host': _hostOf(_currentVisualizerUrl),
         });
@@ -975,7 +983,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         _isVisualizerVisible = true;
         _visualizerReady = false;
       });
-      _armScreenOpenWatchdog(targetUri.host);
+      _screenOpenWatchdog
+          .arm((loadedUrl: targetUri.toString(), linkUrl: originalUrl));
     } catch (e) {
       Logger.error('HomeScreen: Failed to open native visualizer: $e');
       SpotDiagnostics.instance.report('screen_not_opened', {
@@ -987,36 +996,80 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
   }
 
-  // The activity reports screen_opened from onResume. Android refuses to
-  // start an activity from the background (a boot start before the launcher
-  // brings Spot forward) without a word; the screen then stays dark while
-  // this side believes it is shown. Without that report in time, forget the
-  // open so a later trigger (Spot coming to the front) tries again.
-  void _armScreenOpenWatchdog(String host) {
-    _screenOpenWatchdog?.cancel();
-    _screenOpenWatchdog = Timer(_screenOpenTimeout, () {
-      _screenOpenWatchdog = null;
-      if (!mounted || !_isVisualizerVisible) return;
-      Logger.warning(
-          'HomeScreen: the screen did not come up in ${_screenOpenTimeout.inSeconds}s',
-          'visualizer');
-      SpotDiagnostics.instance.report('screen_not_opened', {
+  Future<bool> _isNativeScreenAlive() async {
+    final alive =
+        await _visualizerChannel.invokeMethod<bool>('isVisualizerOpen');
+    return alive ?? false;
+  }
+
+  void _onScreenOpenSlow(ScreenOpen open) {
+    Logger.warning(
+        'HomeScreen: the screen exists but is not in front after '
+            '${_screenOpenTimeout.inSeconds}s',
+        'visualizer');
+    SpotDiagnostics.instance.report(
+      'screen_not_opened',
+      {
         'why': 'other',
-        'detail': 'activity_not_started',
+        'detail': 'activity_not_resumed',
         'timeout_s': _screenOpenTimeout.inSeconds,
-        'url_host': host,
+        'url_host': _hostOf(open.loadedUrl),
         'lifecycle': WidgetsBinding.instance.lifecycleState?.name,
-      });
-      _screenOpenFailedAt = DateTime.now();
-      setState(() {
-        _isVisualizerVisible = false;
-        _visualizerReady = false;
-        _loadedVisualizerUrl = null;
-        _currentVisualizerUrl = null;
-        _hasAutoOpenedVisualizer = false;
-      });
-      SpotDiagnostics.instance.scheduleAutoUpload('screen_failure');
+      },
+      'screen_not_opened:activity_not_resumed',
+      _screenNotOpenedThrottle,
+    );
+  }
+
+  void _onScreenOpenAbandoned(ScreenOpen open) {
+    Logger.warning(
+        'HomeScreen: the screen did not come up in ${_screenOpenTimeout.inSeconds}s',
+        'visualizer');
+    SpotDiagnostics.instance.report('screen_not_opened', {
+      'why': 'other',
+      'detail': 'activity_not_started',
+      'timeout_s': _screenOpenTimeout.inSeconds,
+      'url_host': _hostOf(open.loadedUrl),
+      'lifecycle': WidgetsBinding.instance.lifecycleState?.name,
     });
+    _screenOpenFailedAt = DateTime.now();
+    setState(() {
+      _isVisualizerVisible = false;
+      _visualizerReady = false;
+      _loadedVisualizerUrl = null;
+      _currentVisualizerUrl = null;
+      _hasAutoOpenedVisualizer = false;
+    });
+    _stopVisualizerHeartbeat();
+    SpotDiagnostics.instance.scheduleAutoUpload('screen_failure');
+  }
+
+  // The native screen reported itself up. One given up on as never started
+  // is tracked again, or closed when the link moved on meanwhile.
+  void _onNativeScreenUp() {
+    _screenOpenFailedAt = null;
+    final lateOpen = _screenOpenWatchdog.opened();
+    if (lateOpen == null || !mounted || _isVisualizerVisible) return;
+    if (_visualizerUrl != lateOpen.linkUrl) {
+      Logger.warning(
+          'HomeScreen: a late screen shows an outdated link, closing it',
+          'visualizer');
+      _visualizerChannel.invokeMethod(
+          'closeVisualizer', {'cause': 'url_changed'}).catchError((Object e) {
+        Logger.error('HomeScreen: Failed to close a late screen: $e');
+      });
+      return;
+    }
+    Logger.warning(
+        'HomeScreen: the screen came up late, tracking it again', 'visualizer');
+    setState(() {
+      _loadedVisualizerUrl = lateOpen.loadedUrl;
+      _currentVisualizerUrl = lateOpen.linkUrl;
+      _isVisualizerVisible = true;
+      _visualizerReady = false;
+      _hasAutoOpenedVisualizer = true;
+    });
+    _scheduleVisualizerUpdate();
   }
 
   static String? _hostOf(String? url) {
@@ -1033,9 +1086,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     Duration? throttle;
     switch (reason) {
       case 'screen_opened':
-        _screenOpenWatchdog?.cancel();
-        _screenOpenWatchdog = null;
-        _screenOpenFailedAt = null;
+        _onNativeScreenUp();
       case 'media_error':
         throttleKey = 'media_error:${extra['kind']}';
         throttle = _mediaErrorThrottle;
@@ -1273,8 +1324,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   void _handleVisualizerClosed() {
     final wasVisible = _isVisualizerVisible;
-    _screenOpenWatchdog?.cancel();
-    _screenOpenWatchdog = null;
+    _screenOpenWatchdog.forget();
 
     if (wasVisible) {
       setState(() {

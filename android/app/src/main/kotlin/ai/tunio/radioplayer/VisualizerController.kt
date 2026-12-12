@@ -44,6 +44,11 @@ object VisualizerController {
         }
     }
 
+    fun isOpen(): Boolean {
+        val activity = currentActivity ?: return false
+        return !activity.isFinishing && !activity.isDestroyed
+    }
+
     fun close(cause: String?) {
         val activity = currentActivity ?: return
         activity.runOnUiThread {

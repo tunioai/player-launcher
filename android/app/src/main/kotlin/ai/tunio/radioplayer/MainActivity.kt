@@ -189,6 +189,7 @@ class MainActivity: AudioServiceActivity() {
                     VisualizerController.close(call.argument<String>("cause"))
                     result.success(null)
                 }
+                "isVisualizerOpen" -> result.success(VisualizerController.isOpen())
                 "getScreenCacheInfo" -> {
                     val appContext = applicationContext
                     Thread {
