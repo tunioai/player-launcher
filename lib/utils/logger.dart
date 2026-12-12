@@ -121,7 +121,7 @@ class Logger {
       final handle = _logHandle;
       if (handle == null) return;
       handle.writeStringSync(chunk);
-      _currentFileBytes += chunk.length;
+      _currentFileBytes = handle.positionSync();
       if (_currentFileBytes > maxFileBytes) {
         handle.closeSync();
         _logHandle = null;

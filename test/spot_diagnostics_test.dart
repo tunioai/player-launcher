@@ -11,6 +11,7 @@ import 'package:tunio_radio_player/services/api_service.dart';
 import 'package:tunio_radio_player/services/device_channel/device_channel_protocol.dart';
 import 'package:tunio_radio_player/services/diagnostics/device_facts.dart';
 import 'package:tunio_radio_player/services/diagnostics/log_bundle.dart';
+import 'package:tunio_radio_player/services/diagnostics/spot_diagnostics.dart';
 import 'package:tunio_radio_player/services/failover_reporting_service.dart';
 import 'package:tunio_radio_player/services/storage_service.dart';
 import 'package:tunio_radio_player/utils/logger.dart';
@@ -67,6 +68,33 @@ void main() {
         expect(file.lengthSync(), lessThan(Logger.maxFileBytes + 80 * 1024));
       }
       expect(Logger.logFiles.last.path, endsWith('tunio.log'));
+    });
+
+    test('rotates by bytes on disk, not by characters', () async {
+      final dir = await Directory.systemTemp.createTemp('spot_log_test');
+      addTearDown(() => dir.delete(recursive: true));
+      await Logger.initializeFileLogging(dir.path);
+      final line = 'ж' * 1000;
+      for (var i = 0; i < 3000; i++) {
+        Logger.info(line);
+      }
+      Logger.flush();
+      for (final file in Logger.logFiles) {
+        expect(file.lengthSync(), lessThan(Logger.maxFileBytes + 160 * 1024));
+      }
+    });
+
+    test('a burst of crashes writes the marker once', () async {
+      final dir = await Directory.systemTemp.createTemp('spot_log_test');
+      addTearDown(() => dir.delete(recursive: true));
+      await Logger.initializeFileLogging(dir.path);
+      for (var i = 0; i < 50; i++) {
+        SpotDiagnostics.recordCrash('FlutterError', 'boom $i', null);
+      }
+      final marker = File('${dir.path}/${SpotDiagnostics.dartCrashFile}');
+      final text = marker.readAsStringSync();
+      expect(text, contains('boom 0'));
+      expect(text, isNot(contains('boom 1')));
     });
 
     test('cuts very long lines', () async {
@@ -172,6 +200,19 @@ void main() {
           pin: '123456');
       expect(storage.getDiagnosticEvents(), isEmpty);
       expect(storage.getFailoverEvents(includeSent: false), hasLength(1));
+    });
+
+    test('the queue stays small in prefs even with large events', () async {
+      for (var i = 0; i < 300; i++) {
+        await storage.appendDiagnosticEvent(FailoverEvent.create(
+          direction: FailoverEventDirection.info,
+          reason: 'app_crash_previous',
+          extra: {'last_lines': 'x' * 8000, 'i': i},
+        ));
+      }
+      final events = storage.getDiagnosticEvents();
+      expect(events.length, lessThan(40));
+      expect(events.last.extra?['i'], 299);
     });
 
     test('caps a request at 100 events', () async {

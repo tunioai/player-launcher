@@ -31,6 +31,9 @@ class StorageService {
   static const String _diagnosticEventsKey = 'diagnostic_events';
   static const String _diagnosticsStatePrefix = 'diagnostics.';
   static const int _maxDiagnosticEvents = 300;
+  // Prefs are rewritten whole on every change (and hold the PIN mirror), so
+  // a crash-looping box offline for days must not grow them by megabytes.
+  static const int _maxDiagnosticEventsChars = 256 * 1024;
   // Keep some slack for forward-compat, but never let this grow without bound.
   static const int _maxFailoverTrackHistoryEntries = 250;
 
@@ -374,8 +377,16 @@ class StorageService {
     while (events.length > _maxDiagnosticEvents) {
       events.removeAt(0);
     }
-    await _saveDiagnosticEvents(events);
+    var encoded = _encodeEvents(events);
+    while (encoded.length > _maxDiagnosticEventsChars && events.length > 1) {
+      events.removeAt(0);
+      encoded = _encodeEvents(events);
+    }
+    await _prefs!.setString(_diagnosticEventsKey, encoded);
   }
+
+  static String _encodeEvents(List<FailoverEvent> events) =>
+      jsonEncode(events.map((event) => event.toJson()).toList());
 
   Future<void> removeDiagnosticEvents(Iterable<String> ids) async {
     final drop = ids.toSet();
@@ -387,8 +398,7 @@ class StorageService {
   }
 
   Future<void> _saveDiagnosticEvents(List<FailoverEvent> events) async {
-    final encoded = jsonEncode(events.map((event) => event.toJson()).toList());
-    await _prefs!.setString(_diagnosticEventsKey, encoded);
+    await _prefs!.setString(_diagnosticEventsKey, _encodeEvents(events));
   }
 
   String? getDiagnosticsState(String key) =>

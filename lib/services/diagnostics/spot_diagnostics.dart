@@ -30,6 +30,8 @@ class SpotDiagnostics {
   static const Duration autoUploadDelay = Duration(seconds: 60);
   static const Duration factsRefreshInterval = Duration(hours: 6);
   static const int _maxCrashMarkerBytes = 64 * 1024;
+  static const Duration crashWriteInterval = Duration(seconds: 30);
+  static DateTime? _lastCrashWrite;
   static const int _crashExcerptChars = 8 * 1024;
   static const int _maxHelloDiagnosticsChars = 4000;
 
@@ -223,6 +225,12 @@ class SpotDiagnostics {
   static void recordCrash(String kind, Object error, StackTrace? stack) {
     final dir = _logDir();
     if (dir == null) return;
+    // An error repeating every frame must not fsync on the UI thread every
+    // frame; the first one of a burst is what the next start reports.
+    final now = DateTime.now();
+    final last = _lastCrashWrite;
+    if (last != null && now.difference(last) < crashWriteInterval) return;
+    _lastCrashWrite = now;
     try {
       final file = File('$dir${Platform.pathSeparator}$dartCrashFile');
       if (file.existsSync() && file.lengthSync() > _maxCrashMarkerBytes) {
