@@ -97,6 +97,21 @@ void main() {
       expect(text, isNot(contains('boom 1')));
     });
 
+    test('masks credentials before they reach the file', () {
+      expect(
+          Logger.redact(
+              '{"config":{"admin_key":"a4bab959aca3","offline_mode":false'),
+          '{"config":{"admin_key":"***","offline_mode":false');
+      expect(
+          Logger.redact(
+              '{config: {admin_key: a4bab959aca3, is_plan_expired: false'),
+          '{config: {admin_key: ***, is_plan_expired: false');
+      expect(Logger.redact('GET /x?api_key=abc123&pin=1'),
+          'GET /x?api_key=***&pin=1');
+      expect(Logger.redact('stream_url: https://r.tunio.ai/a.aac'),
+          'stream_url: https://r.tunio.ai/a.aac');
+    });
+
     test('cuts very long lines', () async {
       final dir = await Directory.systemTemp.createTemp('spot_log_test');
       addTearDown(() => dir.delete(recursive: true));

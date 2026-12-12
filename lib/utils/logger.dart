@@ -95,11 +95,21 @@ class Logger {
     if (current.existsSync()) current.renameSync('$path.1');
   }
 
+  // The file is uploaded on request: credentials in API dumps (the link's
+  // admin key, API keys, tokens) stay on the device.
+  static final RegExp _secret = RegExp(
+      r'''((?:admin_key|adminKey|api_key|apiKey|secret|password|access_token|refresh_token)["']?\s*[:=]\s*["']?)[^\s,;"'}&)]+''');
+
+  /// [line] with credential values masked.
+  static String redact(String line) =>
+      line.replaceAllMapped(_secret, (match) => '${match[1]}***');
+
   static void _writeLine(String line) {
     if (_logFilePath == null) return;
-    final text = line.length > _maxLineChars
+    final cut = line.length > _maxLineChars
         ? '${line.substring(0, _maxLineChars)} …[${line.length - _maxLineChars} chars cut]'
         : line;
+    final text = redact(cut);
     _pending.add(text);
     _pendingBytes += text.length + 1;
     if (_pendingBytes >= _maxPendingBytes) {
