@@ -21,7 +21,11 @@ import android.view.WindowInsets
 import android.view.WindowManager
 import android.util.Log
 import android.webkit.CookieManager
+import android.net.http.SslError
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.SslErrorHandler
+import android.webkit.WebResourceError
 import android.webkit.ConsoleMessage
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -29,6 +33,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
@@ -114,6 +119,11 @@ class VisualizerActivity : Activity() {
         const val EXTRA_LOW_PERFORMANCE_MODE = "low_performance_mode"
         const val EXTRA_ROTATION = "screen_rotation"
         private const val TAG = "VisualizerActivity"
+        private const val PAGE_HEARTBEAT_INTERVAL_MS = 30_000L
+        private const val PAGE_HEARTBEAT_LOST_AFTER_MS = 90_000L
+        private const val RENDER_RECOVERY_WINDOW_MS = 10 * 60_000L
+        private const val RENDER_RECOVERY_MAX = 3
+        private const val MEDIA_ERROR_THROTTLE_MS = 60_000L
         private const val VIDEO_CACHE_DIR_NAME = "visualizer_video_cache"
         private const val IMAGE_CACHE_DIR_NAME = "visualizer_image_cache"
         private const val IMAGE_CACHE_MAX_BYTES = 512L * 1024L * 1024L // 512 MB
@@ -542,8 +552,29 @@ class VisualizerActivity : Activity() {
     @Volatile
     private var activeImagePrefetchConnection: HttpURLConnection? = null
 
+    // Diagnostics: what the screen did, for Spot's lifecycle events.
+    private var createdAtMs = 0L
+    private var openedReported = false
+    private var currentPageUrl: String? = null
+    private var pageLoadStartedAtMs = 0L
+    private var pageLoadReported = false
+    private var mainFrameErrorSeen = false
+    private var closeCause: String? = null
+    private var closeDetail: String? = null
+    private var lastPageHeartbeatAtMs = 0L
+    private var pageHeartbeatLostReported = false
+    private val renderRecoveries = ArrayDeque<Long>()
+    private val pageHeartbeatRunnable = object : Runnable {
+        override fun run() {
+            checkPageHeartbeat()
+            playbackGuardHandler.postDelayed(this, PAGE_HEARTBEAT_INTERVAL_MS)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        SpotDiagnostics.init(applicationContext)
+        createdAtMs = SystemClock.elapsedRealtime()
         lowPerformanceMode = intent?.getBooleanExtra(EXTRA_LOW_PERFORMANCE_MODE, false) ?: false
         screenRotation = normalizeRotation(intent?.getIntExtra(EXTRA_ROTATION, 0) ?: 0)
         // Allow inspecting the screen-player WebView from desktop Chrome via
@@ -556,7 +587,22 @@ class VisualizerActivity : Activity() {
         initPlayer()
 
         marqueeOverlayController = MarqueeOverlayController(this)
-        webView = createWebView()
+        try {
+            webView = createWebView()
+        } catch (error: Throwable) {
+            // No WebView provider, or one mid-update: the screen cannot exist.
+            // Report it and close instead of crashing the whole app.
+            SpotDiagnostics.e(TAG, "WebView construction failed", error)
+            VisualizerController.notifyEvent(
+                "screen_webview_unavailable",
+                mapOf("exception" to "${error.javaClass.name}: ${error.message}"),
+            )
+            closeCause = "error"
+            closeDetail = "webview_unavailable"
+            VisualizerController.notifyError("Screen is unavailable on this device (WebView)")
+            finish()
+            return
+        }
         setContentView(createLayout())
 
         videoPlayerView.player = player
@@ -569,6 +615,35 @@ class VisualizerActivity : Activity() {
         } else {
             loadUrl(url)
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (!openedReported && ::webView.isInitialized) {
+            openedReported = true
+            VisualizerController.notifyEvent(
+                "screen_opened",
+                mapOf("ms" to (SystemClock.elapsedRealtime() - createdAtMs), "url_host" to pageHost),
+            )
+        }
+    }
+
+    @Deprecated("Still delivered for the targets Spot runs on")
+    override fun onBackPressed() {
+        closeCause = closeCause ?: "back_button"
+        @Suppress("DEPRECATION")
+        super.onBackPressed()
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        SpotDiagnostics.i(TAG, "user left the screen (home)")
+        if (closeCause == null) closeDetail = "user_leave"
+    }
+
+    fun closeWithCause(cause: String) {
+        if (closeCause == null) closeCause = cause
+        finish()
     }
 
     override fun onNewIntent(intent: Intent?) {
@@ -687,6 +762,32 @@ class VisualizerActivity : Activity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        playbackGuardHandler.removeCallbacks(pageHeartbeatRunnable)
+        val shownMs = SystemClock.elapsedRealtime() - createdAtMs
+        val cause = closeCause
+            ?: if (closeDetail == "user_leave") "user_leave" else if (isFinishing) "other" else "destroyed"
+        VisualizerController.notifyEvent(
+            "screen_closed",
+            mapOf(
+                "cause" to cause,
+                "detail" to closeDetail,
+                "shown_ms" to shownMs,
+                "finishing" to isFinishing,
+                "changing_configurations" to isChangingConfigurations,
+            ),
+        )
+        if (!::webView.isInitialized) {
+            if (VisualizerController.currentActivity == this) {
+                VisualizerController.currentActivity = null
+            }
+            prefetchExecutor.shutdownNow()
+            syncClipExecutor.shutdownNow()
+            imagePrefetchExecutor.shutdownNow()
+            player?.release()
+            player = null
+            VisualizerController.notifyClosed()
+            return
+        }
         stopPlaybackGuard()
         if (VisualizerController.currentActivity == this) {
             VisualizerController.currentActivity = null
@@ -711,7 +812,143 @@ class VisualizerActivity : Activity() {
     }
 
     fun runJavaScript(script: String) {
+        if (!::webView.isInitialized) return
         webView.evaluateJavascript(script, null)
+    }
+
+    private fun urlHost(url: String?): String? = try {
+        url?.let { Uri.parse(it).host }
+    } catch (_: Throwable) {
+        null
+    }
+
+    // A download cancelled for a newer need surfaces wrapped (HttpDataSource
+    // around InterruptedIOException); it is not a media failure.
+    private fun isCancellation(error: Throwable): Boolean {
+        var current: Throwable? = error
+        var depth = 0
+        while (current != null && depth < 8) {
+            if (current is InterruptedIOException || current is InterruptedException) return true
+            current = current.cause
+            depth++
+        }
+        return false
+    }
+
+    private fun reportMediaError(kind: String, source: String?, error: String?) {
+        VisualizerController.notifyEvent(
+            "media_error",
+            mapOf("kind" to kind, "url_host" to urlHost(source), "url" to source, "error" to error),
+            throttleKey = "media_error:$kind",
+            throttleMs = MEDIA_ERROR_THROTTLE_MS,
+        )
+    }
+
+    private fun startPageHeartbeat() {
+        playbackGuardHandler.removeCallbacks(pageHeartbeatRunnable)
+        lastPageHeartbeatAtMs = SystemClock.elapsedRealtime()
+        pageHeartbeatLostReported = false
+        playbackGuardHandler.postDelayed(pageHeartbeatRunnable, PAGE_HEARTBEAT_INTERVAL_MS)
+    }
+
+    // The page's JS must answer a trivial evaluate; a hung renderer or a
+    // frozen main thread of the page never calls back.
+    private fun checkPageHeartbeat() {
+        if (isFinishing || isDestroyed || !::webView.isInitialized) return
+        val now = SystemClock.elapsedRealtime()
+        val silentMs = now - lastPageHeartbeatAtMs
+        if (silentMs >= PAGE_HEARTBEAT_LOST_AFTER_MS && !pageHeartbeatLostReported) {
+            pageHeartbeatLostReported = true
+            VisualizerController.notifyEvent(
+                "screen_heartbeat_lost",
+                mapOf("silent_ms" to silentMs, "url_host" to pageHost),
+            )
+        }
+        val view = webView
+        try {
+            view.evaluateJavascript("1") {
+                if (view !== webView) return@evaluateJavascript
+                val wasLost = pageHeartbeatLostReported
+                lastPageHeartbeatAtMs = SystemClock.elapsedRealtime()
+                pageHeartbeatLostReported = false
+                if (wasLost) {
+                    SpotDiagnostics.w(TAG, "page heartbeat recovered after ${SystemClock.elapsedRealtime() - now + silentMs}ms")
+                }
+            }
+        } catch (error: Throwable) {
+            SpotDiagnostics.w(TAG, "page heartbeat evaluate failed", error)
+        }
+    }
+
+    private fun reportPageError(kind: String, code: Int, description: String?, url: String?) {
+        mainFrameErrorSeen = true
+        SpotDiagnostics.w(TAG, "page error kind=$kind code=$code description=$description url=$url")
+        VisualizerController.notifyEvent(
+            "screen_page_error",
+            mapOf(
+                "kind" to kind,
+                "code" to code,
+                "description" to description,
+                "url_host" to urlHost(url),
+                "url" to url,
+            ),
+            throttleKey = "page_error:$kind:$code",
+            throttleMs = MEDIA_ERROR_THROTTLE_MS,
+        )
+    }
+
+    // The renderer died (crash or killed for memory). Returning true keeps the
+    // app alive; the screen comes back on a fresh WebView. A renderer that
+    // keeps dying is given up on and the screen closed.
+    private fun recoverFromRenderProcessGone(view: WebView?, didCrash: Boolean, priority: Int) {
+        val now = SystemClock.elapsedRealtime()
+        while (renderRecoveries.isNotEmpty() && now - renderRecoveries.first() > RENDER_RECOVERY_WINDOW_MS) {
+            renderRecoveries.removeFirst()
+        }
+        renderRecoveries.addLast(now)
+        val giveUp = renderRecoveries.size > RENDER_RECOVERY_MAX
+        VisualizerController.notifyEvent(
+            "screen_render_process_gone",
+            mapOf(
+                "did_crash" to didCrash,
+                "priority" to priority,
+                "recoveries_in_window" to renderRecoveries.size,
+                "gave_up" to giveUp,
+                "url_host" to pageHost,
+            ),
+        )
+        val dead = view ?: webView
+        val parent = dead.parent as? ViewGroup
+        val index = parent?.indexOfChild(dead) ?: -1
+        parent?.removeView(dead)
+        try {
+            dead.destroy()
+        } catch (_: Throwable) {
+        }
+        if (giveUp || isFinishing || isDestroyed) {
+            closeCause = "error"
+            closeDetail = "render_process_gone"
+            finish()
+            return
+        }
+        try {
+            marqueeOverlayController.clearAll()
+            val fresh = createWebView()
+            webView = fresh
+            val target = parent ?: rootLayout
+            val params = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            )
+            if (index >= 0) target.addView(fresh, index, params) else target.addView(fresh, params)
+            val url = currentPageUrl
+            if (url != null) loadUrl(url)
+        } catch (error: Throwable) {
+            SpotDiagnostics.e(TAG, "WebView could not be recreated", error)
+            closeCause = "error"
+            closeDetail = "render_recreate_failed"
+            finish()
+        }
     }
 
     private fun setupWindow() {
@@ -880,6 +1117,11 @@ class VisualizerActivity : Activity() {
 
                     override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
                         Log.w(TAG, "player error, hard cut fallback: ${error.message}")
+                        reportMediaError(
+                            "player",
+                            player?.currentMediaItem?.localConfiguration?.uri?.toString(),
+                            "${error.errorCodeName}: ${error.message}",
+                        )
                         transitionOverlayView.alpha = 0f
                         if (tryPlayCachedFallback()) {
                             return
@@ -1105,8 +1347,88 @@ class VisualizerActivity : Activity() {
                     return interceptCachedImageRequest(url?.let(Uri::parse))
                 }
 
+                override fun onReceivedError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    error: WebResourceError?,
+                ) {
+                    super.onReceivedError(view, request, error)
+                    if (request?.isForMainFrame != true) return
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        reportPageError(
+                            "network",
+                            error?.errorCode ?: 0,
+                            error?.description?.toString(),
+                            request.url?.toString(),
+                        )
+                    }
+                }
+
+                @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+                override fun onReceivedError(
+                    view: WebView?,
+                    errorCode: Int,
+                    description: String?,
+                    failingUrl: String?,
+                ) {
+                    super.onReceivedError(view, errorCode, description, failingUrl)
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+                        reportPageError("network", errorCode, description, failingUrl)
+                    }
+                }
+
+                override fun onReceivedHttpError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    errorResponse: WebResourceResponse?,
+                ) {
+                    super.onReceivedHttpError(view, request, errorResponse)
+                    if (request?.isForMainFrame != true) return
+                    reportPageError(
+                        "http",
+                        errorResponse?.statusCode ?: 0,
+                        errorResponse?.reasonPhrase,
+                        request.url?.toString(),
+                    )
+                }
+
+                override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
+                    val issuer = try {
+                        error?.certificate?.issuedBy?.dName
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    reportPageError(
+                        "ssl",
+                        error?.primaryError ?: -1,
+                        "issuer=$issuer",
+                        error?.url,
+                    )
+                    handler?.cancel()
+                }
+
+                override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                    val didCrash = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) detail?.didCrash() ?: false else false
+                    val priority = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) detail?.rendererPriorityAtExit() ?: -1 else -1
+                    SpotDiagnostics.e(TAG, "render process gone crash=$didCrash priority=$priority")
+                    recoverFromRenderProcessGone(view, didCrash, priority)
+                    return true
+                }
+
                 override fun onPageFinished(view: WebView?, url: String?) {
                     Log.d(TAG, "onPageFinished url=$url")
+                    if (!pageLoadReported && pageLoadStartedAtMs > 0L) {
+                        pageLoadReported = true
+                        VisualizerController.notifyEvent(
+                            "screen_page_loaded",
+                            mapOf(
+                                "ms" to (SystemClock.elapsedRealtime() - pageLoadStartedAtMs),
+                                "url_host" to urlHost(url),
+                                "had_error" to mainFrameErrorSeen,
+                            ),
+                        )
+                    }
+                    startPageHeartbeat()
                     // A fresh page re-registers its marquees; drop overlays the
                     // previous page never got to clear (crash, reload).
                     marqueeOverlayController.clearAll()
@@ -1142,6 +1464,8 @@ class VisualizerActivity : Activity() {
         if (isFinishing || isDestroyed) {
             return
         }
+        closeCause = closeCause ?: "other"
+        closeDetail = "web_tap"
         clearNativeVideo()
         finish()
     }
@@ -1341,6 +1665,10 @@ class VisualizerActivity : Activity() {
     private fun loadUrl(url: String) {
         marqueeOverlayController.clearAll()
         pageHost = Uri.parse(url).host
+        currentPageUrl = url
+        pageLoadStartedAtMs = SystemClock.elapsedRealtime()
+        pageLoadReported = false
+        mainFrameErrorSeen = false
         webView.loadUrl(url)
     }
 
@@ -1836,6 +2164,7 @@ class VisualizerActivity : Activity() {
                 } else {
                     syncClipRetryAtMs = SystemClock.elapsedRealtime() + SYNC_CLIP_RETRY_MS
                     Log.w(TAG, "sync clip download ended without the file on disk: $source")
+                    reportMediaError("clip_cache", source, "sync clip download ended without the file on disk")
                 }
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
@@ -1844,6 +2173,9 @@ class VisualizerActivity : Activity() {
             } catch (error: Throwable) {
                 syncClipRetryAtMs = SystemClock.elapsedRealtime() + SYNC_CLIP_RETRY_MS
                 Log.d(TAG, "sync clip caching failed for $source: ${error.message}")
+                if (!isCancellation(error)) {
+                    reportMediaError("clip_cache", source, "sync: ${error.javaClass.simpleName}: ${error.message}")
+                }
             } finally {
                 if (syncClipWriter === writer) {
                     syncClipWriter = null
@@ -2575,6 +2907,9 @@ class VisualizerActivity : Activity() {
                 return@submit
             } catch (error: Throwable) {
                 Log.d(TAG, "Priority clip caching failed for $source: ${error.message}")
+                if (!isCancellation(error)) {
+                    reportMediaError("clip_cache", source, "priority: ${error.javaClass.simpleName}: ${error.message}")
+                }
             } finally {
                 if (activeCacheWriter === writer) {
                     activeCacheWriter = null
@@ -2901,6 +3236,9 @@ class VisualizerActivity : Activity() {
             Thread.currentThread().interrupt()
         } catch (error: Throwable) {
             Log.d(TAG, "Video prefetch skipped for $source: ${error.message}")
+            if (!isCancellation(error)) {
+                    reportMediaError("clip_cache", source, "prefetch: ${error.javaClass.simpleName}: ${error.message}")
+                }
         } finally {
             if (activeCacheWriter === writer) {
                 activeCacheWriter = null

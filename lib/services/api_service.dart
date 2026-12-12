@@ -296,4 +296,38 @@ class ApiService {
       rethrow;
     }
   }
+
+  /// Uploads a gzip-compressed log bundle (POST /v1/spot-logs). Returns the
+  /// storage key the server answered with. Throws [ApiError] on any non-2xx.
+  Future<String?> uploadLogs(
+    String pin, {
+    required List<int> gzipBytes,
+    required String reason,
+    String? requestId,
+  }) async {
+    final uri = Uri.parse('$baseUrl/v1/spot-logs').replace(queryParameters: {
+      'pin': pin,
+      'reason': reason,
+      if (requestId != null && requestId.isNotEmpty) 'request_id': requestId,
+    });
+    final headers = Map<String, String>.from(PlatformInfo.apiHeaders)
+      ..['Content-Type'] = 'application/gzip';
+    final response = await http
+        .post(uri, headers: headers, body: gzipBytes)
+        .timeout(const Duration(seconds: 60));
+    if (response.statusCode >= 200 && response.statusCode < 300) {
+      try {
+        final data = json.decode(response.body);
+        if (data is Map<String, dynamic>) return data['key'] as String?;
+      } catch (_) {}
+      return null;
+    }
+    final body = response.body;
+    throw ApiError(
+      message:
+          'Log upload failed (${response.statusCode}): ${body.length > 300 ? body.substring(0, 300) : body}',
+      statusCode: response.statusCode,
+      isFromBackend: true,
+    );
+  }
 }

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:developer' as developer;
 import 'dart:io';
 import 'package:flutter/foundation.dart';
@@ -11,55 +12,123 @@ enum LogLevel {
 
 class Logger {
   // Persistent on-disk sink so a packaged build (no visible stdout) still
-  // leaves a log the user can hand over after a crash. Kept open for the whole
-  // session; writes are synchronous so the last lines survive even a hard
-  // native crash (they reach the OS file cache, which outlives the process).
+  // leaves a log the user can hand over or upload after an incident. Every
+  // level reaches the file. Debug/info lines are buffered and written in
+  // batches; a warning or an error flushes the buffer at once, so the lines
+  // right before a crash reach the OS file cache, which outlives the process.
   static RandomAccessFile? _logHandle;
   static String? _logFilePath;
+  static int _currentFileBytes = 0;
+  static final List<String> _pending = <String>[];
+  static int _pendingBytes = 0;
+  static Timer? _flushTimer;
 
-  // By default only warnings/errors reach the file — enough for crash
-  // forensics without hammering the filesystem with the debug/info stream.
-  // Verbose mode persists every level (opt-in via TUNIO_VERBOSE / --dart-define).
-  static bool _persistAllLevels = false;
+  static const String logFileName = 'tunio.log';
+  static const int maxFileBytes = 1024 * 1024;
+
+  /// Rotated copies kept besides the live file: tunio.log.1 … tunio.log.3.
+  static const int rotatedFiles = 3;
+  static const int _maxLineChars = 8 * 1024;
+  static const int _maxPendingBytes = 64 * 1024;
+  static const Duration _flushDelay = Duration(seconds: 2);
 
   /// Absolute path of the current log file, or null before file logging is
   /// initialized. Surface this so the user knows what to send.
   static String? get logFilePath => _logFilePath;
 
-  /// Opens (and size-rotates) the log file under [directoryPath]. When
-  /// [verbose] is false only warnings/errors are written to disk. Safe to call
-  /// once at startup; never throws — logging must not break app launch.
-  static Future<void> initializeFileLogging(String directoryPath,
-      {bool verbose = false}) async {
-    _persistAllLevels = verbose;
+  /// Directory holding the log files, or null before initialization.
+  static String? get logDirectory =>
+      _logFilePath == null ? null : File(_logFilePath!).parent.path;
+
+  /// The log files that exist, oldest first.
+  static List<File> get logFiles {
+    final path = _logFilePath;
+    if (path == null) return const <File>[];
+    final files = <File>[];
+    for (var index = rotatedFiles; index >= 1; index--) {
+      final file = File('$path.$index');
+      if (file.existsSync()) files.add(file);
+    }
+    final current = File(path);
+    if (current.existsSync()) files.add(current);
+    return files;
+  }
+
+  /// Opens (and size-rotates) the log file under [directoryPath]. Safe to
+  /// call once at startup; never throws — logging must not break app launch.
+  static Future<void> initializeFileLogging(String directoryPath) async {
     try {
       final dir = Directory(directoryPath);
       if (!dir.existsSync()) {
         dir.createSync(recursive: true);
       }
-      final path = '${dir.path}${Platform.pathSeparator}tunio.log';
-      final file = File(path);
-      // Rotate at ~2 MB, keeping a single previous copy (tunio.log.1).
-      if (file.existsSync() && file.lengthSync() > 2 * 1024 * 1024) {
-        final previous = File('$path.1');
-        if (previous.existsSync()) {
-          previous.deleteSync();
-        }
-        file.renameSync(previous.path);
-      }
-      _logHandle = File(path).openSync(mode: FileMode.append);
+      final path = '${dir.path}${Platform.pathSeparator}$logFileName';
       _logFilePath = path;
+      final file = File(path);
+      if (file.existsSync() && file.lengthSync() > maxFileBytes) {
+        _rotateFiles(path);
+      }
+      _openHandle(path);
       _writeLine(
           '===== session start ${DateTime.now().toIso8601String()} =====');
+      flush();
     } catch (e) {
       // ignore: avoid_print
       print('Logger: failed to initialize file logging: $e');
     }
   }
 
+  static void _openHandle(String path) {
+    final handle = File(path).openSync(mode: FileMode.append);
+    _logHandle = handle;
+    _currentFileBytes = handle.lengthSync();
+  }
+
+  static void _rotateFiles(String path) {
+    final oldest = File('$path.$rotatedFiles');
+    if (oldest.existsSync()) oldest.deleteSync();
+    for (var index = rotatedFiles - 1; index >= 1; index--) {
+      final file = File('$path.$index');
+      if (file.existsSync()) file.renameSync('$path.${index + 1}');
+    }
+    final current = File(path);
+    if (current.existsSync()) current.renameSync('$path.1');
+  }
+
   static void _writeLine(String line) {
+    if (_logFilePath == null) return;
+    final text = line.length > _maxLineChars
+        ? '${line.substring(0, _maxLineChars)} …[${line.length - _maxLineChars} chars cut]'
+        : line;
+    _pending.add(text);
+    _pendingBytes += text.length + 1;
+    if (_pendingBytes >= _maxPendingBytes) {
+      flush();
+      return;
+    }
+    _flushTimer ??= Timer(_flushDelay, flush);
+  }
+
+  /// Writes the buffered lines to disk. Never throws.
+  static void flush() {
+    _flushTimer?.cancel();
+    _flushTimer = null;
+    if (_pending.isEmpty) return;
+    final chunk = '${_pending.join('\n')}\n';
+    _pending.clear();
+    _pendingBytes = 0;
     try {
-      _logHandle?.writeStringSync('$line\n');
+      final handle = _logHandle;
+      if (handle == null) return;
+      handle.writeStringSync(chunk);
+      _currentFileBytes += chunk.length;
+      if (_currentFileBytes > maxFileBytes) {
+        handle.closeSync();
+        _logHandle = null;
+        final path = _logFilePath!;
+        _rotateFiles(path);
+        _openHandle(path);
+      }
     } catch (_) {
       // Never let a logging failure propagate.
     }
@@ -104,12 +173,9 @@ class Logger {
     final tagStr = tag != null ? '[$tag] ' : '';
     final formattedMessage = '$timestamp $levelStr $tagStr$message';
 
-    // Persist warnings/errors always; the noisy debug/info stream only in
-    // verbose mode, so a packaged build does not write to disk continuously.
-    if (_persistAllLevels ||
-        level == LogLevel.warning ||
-        level == LogLevel.error) {
-      _writeLine(formattedMessage);
+    _writeLine(formattedMessage);
+    if (level == LogLevel.warning || level == LogLevel.error) {
+      flush();
     }
 
     // Output to both developer.log and print for Flutter debug console

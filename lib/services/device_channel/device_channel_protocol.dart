@@ -74,13 +74,29 @@ String helloFrame({
   required String version,
   String kind = 'spot',
   List<String> capabilities = const ['playback', 'volume'],
+  Map<String, dynamic>? diagnostics,
 }) {
   return encodeDeviceFrame('hello', data: {
     'device_id': deviceId,
     'kind': kind,
     'version': version,
     'capabilities': capabilities,
+    if (diagnostics != null) 'diagnostics': diagnostics,
   });
+}
+
+/// The answer to an `upload_logs` request, sent once the upload finished or
+/// failed. The server keeps frames under 8 KB, so the error is cut short.
+String uploadLogsResultFrame({
+  required String requestId,
+  required bool ok,
+  String? error,
+}) {
+  final trimmed =
+      error != null && error.length > 1000 ? error.substring(0, 1000) : error;
+  return encodeDeviceFrame('upload_logs_result',
+      id: requestId,
+      data: {'request_id': requestId, 'ok': ok, 'error': trimmed});
 }
 
 /// Whether the point sounds, for the control panel: a point stopped on its own

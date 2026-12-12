@@ -28,6 +28,9 @@ class StorageService {
   static const String _cachedWarningMessagePathKey =
       'cached_warning_message_path';
   static const int _maxFailoverEvents = 200;
+  static const String _diagnosticEventsKey = 'diagnostic_events';
+  static const String _diagnosticsStatePrefix = 'diagnostics.';
+  static const int _maxDiagnosticEvents = 300;
   // Keep some slack for forward-compat, but never let this grow without bound.
   static const int _maxFailoverTrackHistoryEntries = 250;
 
@@ -346,6 +349,53 @@ class StorageService {
   Future<void> _saveFailoverEvents(List<FailoverEvent> events) async {
     final encoded = jsonEncode(events.map((event) => event.toJson()).toList());
     await _prefs!.setString(_failoverEventsKey, encoded);
+  }
+
+  // Diagnostic (direction "info") events wait in their own queue, so a burst
+  // of them can never push an unsent failover event out of its bounded list.
+  List<FailoverEvent> getDiagnosticEvents() {
+    final raw = _prefs!.getString(_diagnosticEventsKey);
+    if (raw == null || raw.isEmpty) return <FailoverEvent>[];
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return <FailoverEvent>[];
+      return decoded
+          .whereType<Map<String, dynamic>>()
+          .map(FailoverEvent.fromJson)
+          .toList(growable: true);
+    } catch (e) {
+      Logger.error('Failed to decode diagnostic events: $e', 'StorageService');
+      return <FailoverEvent>[];
+    }
+  }
+
+  Future<void> appendDiagnosticEvent(FailoverEvent event) async {
+    final events = getDiagnosticEvents()..add(event);
+    while (events.length > _maxDiagnosticEvents) {
+      events.removeAt(0);
+    }
+    await _saveDiagnosticEvents(events);
+  }
+
+  Future<void> removeDiagnosticEvents(Iterable<String> ids) async {
+    final drop = ids.toSet();
+    if (drop.isEmpty) return;
+    final events = getDiagnosticEvents();
+    final kept = events.where((event) => !drop.contains(event.id)).toList();
+    if (kept.length == events.length) return;
+    await _saveDiagnosticEvents(kept);
+  }
+
+  Future<void> _saveDiagnosticEvents(List<FailoverEvent> events) async {
+    final encoded = jsonEncode(events.map((event) => event.toJson()).toList());
+    await _prefs!.setString(_diagnosticEventsKey, encoded);
+  }
+
+  String? getDiagnosticsState(String key) =>
+      _prefs!.getString('$_diagnosticsStatePrefix$key');
+
+  Future<void> setDiagnosticsState(String key, String value) async {
+    await _prefs!.setString('$_diagnosticsStatePrefix$key', value);
   }
 
   // Failover track playback history (uuid -> lastPlayedAtMillis)

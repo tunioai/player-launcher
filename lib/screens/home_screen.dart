@@ -22,6 +22,7 @@ import '../services/failover_service.dart';
 import '../services/autostart_service.dart';
 import '../services/app_update_service.dart';
 import '../services/desktop_lifecycle_service.dart';
+import '../services/diagnostics/spot_diagnostics.dart';
 import '../services/screen_rotation.dart';
 import '../services/stream_type.dart';
 import '../widgets/code_input_widget.dart';
@@ -45,7 +46,7 @@ class HomeScreen extends StatefulWidget {
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> {
+class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   late IRadioService _radioService;
   late IFailoverService _failoverService;
   bool _serviceInitialized = false;
@@ -100,6 +101,21 @@ class _HomeScreenState extends State<HomeScreen> {
       MethodChannel('ai.tunio/visualizer');
   static const bool _androidLowPerformanceVisualizerMode = true;
 
+  // Screen diagnostics: what the screen did and why it did not open.
+  static const Duration _screenOpenTimeout = Duration(seconds: 30);
+  static const Duration _screenOpenRetryPause = Duration(seconds: 60);
+  static const Duration _screenNotOpenedThrottle = Duration(minutes: 10);
+  static const Duration _mediaErrorThrottle = Duration(minutes: 10);
+  bool _screenOpenedThisRun = false;
+  bool _alreadyOpenReported = false;
+  String? _nextOpenTrigger;
+  DateTime? _screenShownAt;
+  DateTime? _screenLoadStartedAt;
+  bool _screenLoadReported = false;
+  Timer? _screenOpenWatchdog;
+  DateTime? _screenOpenFailedAt;
+  StreamSubscription<ww.WebErrorStatus>? _windowsLoadErrorSubscription;
+
   // Subscriptions
   StreamSubscription<RadioState>? _radioStateSubscription;
   StreamSubscription<NetworkState>? _networkStateSubscription;
@@ -109,6 +125,7 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     ScreenRotation.degrees.addListener(_syncNativeVisualizerRotation);
     if (_isAndroid) {
       _visualizerChannel.setMethodCallHandler(_handleVisualizerChannelCall);
@@ -174,7 +191,17 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // A screen that could not open while Spot was in the background (Android
+    // blocks activity starts from there) gets another try when it is back.
+    if (state == AppLifecycleState.resumed) _maybeAutoOpenVisualizer();
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _screenOpenWatchdog?.cancel();
+    _windowsLoadErrorSubscription?.cancel();
     ScreenRotation.degrees.removeListener(_syncNativeVisualizerRotation);
     if (_isAndroid) {
       _visualizerChannel.setMethodCallHandler(null);
@@ -354,9 +381,16 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  void _resetVisualizerState({bool closeNative = false}) {
+  void _resetVisualizerState(
+      {bool closeNative = false, String cause = 'other'}) {
+    if (_isVisualizerVisible) {
+      Logger.info('HomeScreen: closing the screen ($cause)', 'visualizer');
+      if (cause == 'url_changed') _nextOpenTrigger = 'config_change';
+      if (!_isAndroid) _reportScreenClosed(cause);
+    }
+    _screenOpenWatchdog?.cancel();
     if (closeNative && _isAndroid && _isVisualizerVisible) {
-      _visualizerChannel.invokeMethod('closeVisualizer');
+      _visualizerChannel.invokeMethod('closeVisualizer', {'cause': cause});
     }
     _isVisualizerVisible = false;
     _visualizerController = null;
@@ -368,6 +402,8 @@ class _HomeScreenState extends State<HomeScreen> {
     final oldWindowsSub = _windowsLoadingSubscription;
     _windowsVisualizerController = null;
     _windowsLoadingSubscription = null;
+    _windowsLoadErrorSubscription?.cancel();
+    _windowsLoadErrorSubscription = null;
     if (oldWindowsController != null || oldWindowsSub != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) async {
         await oldWindowsSub?.cancel();
@@ -388,7 +424,13 @@ class _HomeScreenState extends State<HomeScreen> {
     }
 
     switch (call.method) {
+      case 'visualizerEvent':
+        _handleNativeScreenEvent(call.arguments);
+        break;
       case 'visualizerReady':
+        SpotDiagnostics.instance.report('screen_ready', {
+          'url_host': _hostOf(_currentVisualizerUrl),
+        });
         setState(() {
           _visualizerReady = true;
         });
@@ -451,7 +493,11 @@ class _HomeScreenState extends State<HomeScreen> {
             (initialConfig != null &&
                 (initialVisualizerUrl == null ||
                     initialVisualizerUrl.isEmpty))) {
-          _resetVisualizerState(closeNative: true);
+          _resetVisualizerState(
+              closeNative: true,
+              cause: SystemState.instance.serviceSuspended
+                  ? 'service_suspended'
+                  : 'config_no_screen');
         }
 
         if (!_radioState.isConnected) {
@@ -498,7 +544,7 @@ class _HomeScreenState extends State<HomeScreen> {
               _lastStreamUrl = newStreamUrl;
             }
             if (hasStreamChanged) {
-              _resetVisualizerState(closeNative: true);
+              _resetVisualizerState(closeNative: true, cause: 'url_changed');
             }
 
             // A state carrying no config at all -- Connecting, or an error on
@@ -517,12 +563,23 @@ class _HomeScreenState extends State<HomeScreen> {
             if (SystemState.instance.serviceSuspended ||
                 (newConfig != null &&
                     (newVisualizerUrl == null || newVisualizerUrl.isEmpty))) {
-              _resetVisualizerState(closeNative: true);
+              _resetVisualizerState(
+                  closeNative: true,
+                  cause: SystemState.instance.serviceSuspended
+                      ? 'service_suspended'
+                      : 'config_no_screen');
             } else if (newVisualizerUrl != null &&
                 _loadedVisualizerUrl != null &&
                 _currentVisualizerUrl != null &&
                 _currentVisualizerUrl != newVisualizerUrl) {
-              _resetVisualizerState(closeNative: true);
+              _resetVisualizerState(closeNative: true, cause: 'url_changed');
+            }
+            if (state is RadioStateConnected && newConfig != null) {
+              SpotDiagnostics.instance.updateLink(
+                hasStream: _isRealStreamUrl(newConfig.streamUrl),
+                hasScreen:
+                    newVisualizerUrl != null && newVisualizerUrl.isNotEmpty,
+              );
             }
             final linkedRotation = state.config?.screenRotation;
             if (linkedRotation != null) {
@@ -661,7 +718,7 @@ class _HomeScreenState extends State<HomeScreen> {
               _DismissVisualizerIntent:
                   CallbackAction<_DismissVisualizerIntent>(
                 onInvoke: (intent) {
-                  _closeVisualizer();
+                  _closeVisualizer(cause: 'back_button');
                   return null;
                 },
               ),
@@ -780,7 +837,7 @@ class _HomeScreenState extends State<HomeScreen> {
           shape: const CircleBorder(),
           clipBehavior: Clip.antiAlias,
           child: IconButton(
-            onPressed: _openVisualizer,
+            onPressed: () => _openVisualizer(trigger: 'button'),
             tooltip: 'Open visualizer',
             icon: Icon(
               Icons.graphic_eq,
@@ -807,9 +864,9 @@ class _HomeScreenState extends State<HomeScreen> {
     return result;
   }
 
-  void _openVisualizer() async {
+  void _openVisualizer({String trigger = 'button'}) async {
     if (SystemState.instance.serviceSuspended) {
-      _resetVisualizerState(closeNative: true);
+      _resetVisualizerState(closeNative: true, cause: 'service_suspended');
       return;
     }
 
@@ -823,6 +880,14 @@ class _HomeScreenState extends State<HomeScreen> {
       _showError('Visualizer link is invalid');
       return;
     }
+
+    _screenOpenedThisRun = true;
+    _alreadyOpenReported = false;
+    SpotDiagnostics.instance.report('screen_open_requested', {
+      'trigger': trigger,
+      'url_host': uri.host,
+      'platform': defaultTargetPlatform.name,
+    });
 
     final queryParameters = Map<String, String>.from(uri.queryParameters);
     queryParameters['embedded'] = '1';
@@ -852,6 +917,7 @@ class _HomeScreenState extends State<HomeScreen> {
         ..setNavigationDelegate(
           NavigationDelegate(
             onPageFinished: (_) {
+              _reportScreenPageLoaded();
               _visualizerReady = true;
               _postVisualizerUpdate();
               _startVisualizerHeartbeat(forceRestart: true);
@@ -867,6 +933,7 @@ class _HomeScreenState extends State<HomeScreen> {
         _isVisualizerVisible = true;
         _visualizerReady = false;
       });
+      _reportScreenShown();
     } else {
       setState(() {
         _isVisualizerVisible = true;
@@ -908,10 +975,117 @@ class _HomeScreenState extends State<HomeScreen> {
         _isVisualizerVisible = true;
         _visualizerReady = false;
       });
+      _armScreenOpenWatchdog(targetUri.host);
     } catch (e) {
       Logger.error('HomeScreen: Failed to open native visualizer: $e');
+      SpotDiagnostics.instance.report('screen_not_opened', {
+        'why': 'other',
+        'detail': 'open_failed',
+        'error': e.toString(),
+      });
       _showError('Failed to open visualizer');
     }
+  }
+
+  // The activity reports screen_opened from onResume. Android refuses to
+  // start an activity from the background (a boot start before the launcher
+  // brings Spot forward) without a word; the screen then stays dark while
+  // this side believes it is shown. Without that report in time, forget the
+  // open so a later trigger (Spot coming to the front) tries again.
+  void _armScreenOpenWatchdog(String host) {
+    _screenOpenWatchdog?.cancel();
+    _screenOpenWatchdog = Timer(_screenOpenTimeout, () {
+      _screenOpenWatchdog = null;
+      if (!mounted || !_isVisualizerVisible) return;
+      Logger.warning(
+          'HomeScreen: the screen did not come up in ${_screenOpenTimeout.inSeconds}s',
+          'visualizer');
+      SpotDiagnostics.instance.report('screen_not_opened', {
+        'why': 'other',
+        'detail': 'activity_not_started',
+        'timeout_s': _screenOpenTimeout.inSeconds,
+        'url_host': host,
+        'lifecycle': WidgetsBinding.instance.lifecycleState?.name,
+      });
+      _screenOpenFailedAt = DateTime.now();
+      setState(() {
+        _isVisualizerVisible = false;
+        _visualizerReady = false;
+        _loadedVisualizerUrl = null;
+        _currentVisualizerUrl = null;
+        _hasAutoOpenedVisualizer = false;
+      });
+      SpotDiagnostics.instance.scheduleAutoUpload('screen_failure');
+    });
+  }
+
+  static String? _hostOf(String? url) {
+    if (url == null) return null;
+    return Uri.tryParse(url)?.host;
+  }
+
+  void _handleNativeScreenEvent(Object? arguments) {
+    if (arguments is! Map) return;
+    final extra = arguments.map((key, value) => MapEntry('$key', value));
+    final reason = extra.remove('reason');
+    if (reason is! String || reason.isEmpty) return;
+    String? throttleKey;
+    Duration? throttle;
+    switch (reason) {
+      case 'screen_opened':
+        _screenOpenWatchdog?.cancel();
+        _screenOpenWatchdog = null;
+        _screenOpenFailedAt = null;
+      case 'media_error':
+        throttleKey = 'media_error:${extra['kind']}';
+        throttle = _mediaErrorThrottle;
+      case 'screen_page_error':
+        throttleKey = 'screen_page_error:${extra['kind']}:${extra['code']}';
+        throttle = _mediaErrorThrottle;
+      case 'screen_render_process_gone':
+        throttle = const Duration(minutes: 1);
+    }
+    SpotDiagnostics.instance.report(reason, extra, throttleKey, throttle);
+    if (reason == 'screen_page_error' ||
+        reason == 'screen_render_process_gone' ||
+        reason == 'screen_webview_unavailable') {
+      SpotDiagnostics.instance.scheduleAutoUpload('screen_failure');
+    }
+  }
+
+  void _reportScreenShown() {
+    _screenShownAt = DateTime.now();
+    _screenLoadStartedAt = _screenShownAt;
+    _screenLoadReported = false;
+    SpotDiagnostics.instance.report('screen_opened', {
+      'url_host': _hostOf(_currentVisualizerUrl),
+    });
+  }
+
+  void _reportScreenPageLoaded() {
+    final started = _screenLoadStartedAt;
+    if (_screenLoadReported || started == null) return;
+    _screenLoadReported = true;
+    SpotDiagnostics.instance.report('screen_page_loaded', {
+      'ms': DateTime.now().difference(started).inMilliseconds,
+      'url_host': _hostOf(_currentVisualizerUrl),
+    });
+    SpotDiagnostics.instance.report('screen_ready', {
+      'url_host': _hostOf(_currentVisualizerUrl),
+    });
+  }
+
+  // Android's activity reports its own close; the in-app WebViews (Windows,
+  // macOS) are reported from here.
+  void _reportScreenClosed(String cause) {
+    final shownAt = _screenShownAt;
+    _screenShownAt = null;
+    SpotDiagnostics.instance.report('screen_closed', {
+      'cause': cause,
+      'shown_ms': shownAt == null
+          ? null
+          : DateTime.now().difference(shownAt).inMilliseconds,
+    });
   }
 
   Future<void> _openWindowsVisualizer(Uri targetUri, String originalUrl) async {
@@ -945,6 +1119,10 @@ class _HomeScreenState extends State<HomeScreen> {
       if (webViewVersion == null) {
         Logger.error(
             'HomeScreen: WebView2 Runtime is not installed — visualizer unavailable');
+        SpotDiagnostics.instance.report('screen_webview_unavailable', {
+          'exception': 'WebView2 Runtime is not installed',
+        });
+        SpotDiagnostics.instance.scheduleAutoUpload('screen_failure');
         _showError('WebView2 Runtime is required for the visualizer');
         return;
       }
@@ -967,8 +1145,23 @@ class _HomeScreenState extends State<HomeScreen> {
       Logger.info('Windows visualizer: controller ready, loading $targetUri',
           'visualizer');
 
+      await _windowsLoadErrorSubscription?.cancel();
+      _windowsLoadErrorSubscription = controller.onLoadError.listen((status) {
+        SpotDiagnostics.instance.report(
+          'screen_page_error',
+          {
+            'kind': 'network',
+            'code': status.name,
+            'url_host': targetUri.host,
+          },
+          'screen_page_error:network:${status.name}',
+          _mediaErrorThrottle,
+        );
+        SpotDiagnostics.instance.scheduleAutoUpload('screen_failure');
+      });
       _windowsLoadingSubscription = controller.loadingState.listen((state) {
         if (state == ww.LoadingState.navigationCompleted) {
+          _reportScreenPageLoaded();
           _visualizerReady = true;
           _postVisualizerUpdate();
           _startVisualizerHeartbeat(forceRestart: true);
@@ -989,12 +1182,17 @@ class _HomeScreenState extends State<HomeScreen> {
         _isVisualizerVisible = true;
         _visualizerReady = false;
       });
+      _reportScreenShown();
 
       _syncVisualizerFullScreen(visible: true);
       _focusVisualizerCloseButton();
       _scheduleVisualizerUpdate();
     } catch (e) {
       Logger.error('HomeScreen: Failed to open Windows visualizer: $e');
+      SpotDiagnostics.instance.report('screen_webview_unavailable', {
+        'exception': e.toString(),
+      });
+      SpotDiagnostics.instance.scheduleAutoUpload('screen_failure');
       _showError('Failed to open visualizer');
     } finally {
       _windowsVisualizerOpening = false;
@@ -1059,13 +1257,15 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  void _closeVisualizer() {
+  void _closeVisualizer({String cause = 'other'}) {
     if (!_isVisualizerVisible) {
       return;
     }
 
     if (_isAndroid) {
-      _visualizerChannel.invokeMethod('closeVisualizer');
+      _visualizerChannel.invokeMethod('closeVisualizer', {'cause': cause});
+    } else {
+      _reportScreenClosed(cause);
     }
 
     _handleVisualizerClosed();
@@ -1073,6 +1273,8 @@ class _HomeScreenState extends State<HomeScreen> {
 
   void _handleVisualizerClosed() {
     final wasVisible = _isVisualizerVisible;
+    _screenOpenWatchdog?.cancel();
+    _screenOpenWatchdog = null;
 
     if (wasVisible) {
       setState(() {
@@ -1219,16 +1421,26 @@ class _HomeScreenState extends State<HomeScreen> {
     if (!mounted) return;
     if (_isVisualizerVisible) return;
     if (SystemState.instance.serviceSuspended) {
+      _reportScreenNotOpened('service_suspended');
       _hasAutoOpenedVisualizer = false;
-      _resetVisualizerState(closeNative: true);
+      _resetVisualizerState(closeNative: true, cause: 'service_suspended');
       return;
     }
     if (!_radioState.isConnected) {
+      _reportScreenNotOpened('not_connected');
       _hasAutoOpenedVisualizer = false;
       return;
     }
 
     if (_hasAutoOpenedVisualizer) {
+      _reportScreenNotOpened('already_open_flag');
+      return;
+    }
+
+    final failedAt = _screenOpenFailedAt;
+    if (failedAt != null &&
+        DateTime.now().difference(failedAt) < _screenOpenRetryPause) {
+      _reportScreenNotOpened('other', detail: 'retry_pause');
       return;
     }
 
@@ -1239,7 +1451,32 @@ class _HomeScreenState extends State<HomeScreen> {
     }
 
     _hasAutoOpenedVisualizer = true;
-    _openVisualizer();
+    final trigger = _nextOpenTrigger ??
+        (_screenOpenedThisRun ? 'auto_connect' : 'auto_start');
+    _nextOpenTrigger = null;
+    _openVisualizer(trigger: trigger);
+  }
+
+  // Only when the link has a screen: a point without one has nothing to say.
+  void _reportScreenNotOpened(String why, {String? detail}) {
+    final url = _radioState.config?.visualizerUrl;
+    if (url == null || url.isEmpty) return;
+    // Once per close: the flag stays set for as long as the screen stays shut.
+    if (why == 'already_open_flag') {
+      if (_alreadyOpenReported) return;
+      _alreadyOpenReported = true;
+    }
+    SpotDiagnostics.instance.report(
+      'screen_not_opened',
+      {
+        'why': why,
+        if (detail != null) 'detail': detail,
+        'url_host': _hostOf(url),
+        'state': _radioState.runtimeType.toString(),
+      },
+      'screen_not_opened:$why:${detail ?? ''}',
+      _screenNotOpenedThrottle,
+    );
   }
 
   void _showError(String message) {
@@ -1284,6 +1521,25 @@ class _HomeScreenState extends State<HomeScreen> {
     } catch (e) {
       Logger.error('HomeScreen: Failed to clear failover cache: $e');
       _showError('Failed to clear failover cache: $e');
+    }
+  }
+
+  bool _manualUploadRunning = false;
+
+  // Hidden support action: long-press the "Cached" chip to send the logs.
+  Future<void> _uploadLogsManually() async {
+    if (_manualUploadRunning) return;
+    _manualUploadRunning = true;
+    _showSuccess('Sending logs…');
+    try {
+      final error = await SpotDiagnostics.instance.uploadLogs(reason: 'manual');
+      if (error == null) {
+        _showSuccess('Logs sent');
+      } else {
+        _showError('Logs not sent: $error');
+      }
+    } finally {
+      _manualUploadRunning = false;
     }
   }
 
@@ -1449,7 +1705,7 @@ class _HomeScreenState extends State<HomeScreen> {
       canPop: !_isVisualizerVisible,
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop && _isVisualizerVisible) {
-          _closeVisualizer();
+          _closeVisualizer(cause: 'back_button');
         }
       },
       child: Stack(
@@ -1949,6 +2205,7 @@ class _HomeScreenState extends State<HomeScreen> {
       // Failover cache indicator (clickable to clear cache)
       GestureDetector(
         onTap: _clearFailoverCache,
+        onLongPress: _uploadLogsManually,
         child: _buildSimpleLabel(
           icon: Icons.offline_pin,
           value: 'Cached: $_cachedTracksCount',

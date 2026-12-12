@@ -219,4 +219,69 @@ void main() {
       await sockets.cancel();
     });
   });
+
+  group('upload_logs', () {
+    late DeviceChannelClient uploader;
+    late List<String> requests;
+
+    setUp(() {
+      requests = [];
+      uploader = DeviceChannelClient(
+        url: server.url,
+        pin: '123456',
+        deviceId: 'test-device',
+        appVersion: '0.0.0+1',
+        onSpot: (body) async {},
+        diagnostics: () => {'model': 'test-box'},
+        onUploadLogs: (requestId) async {
+          requests.add(requestId);
+          return requestId == 'bad' ? 'upload failed' : null;
+        },
+        backoff: ReconnectBackoff(
+          random: Random(1),
+          base: const Duration(milliseconds: 20),
+          cap: const Duration(milliseconds: 40),
+          jitterMs: 0,
+        ),
+      );
+    });
+
+    tearDown(() => uploader.dispose());
+
+    test('hello carries diagnostics and the upload_logs capability', () async {
+      final socketFuture = server.accepted.first;
+      uploader.start();
+      final socket = await socketFuture;
+      final hello = DeviceChannelFrame.decode(await socket.first as String)!;
+      expect(hello.data?['diagnostics'], {'model': 'test-box'});
+      expect(hello.data?['capabilities'], contains('upload_logs'));
+    });
+
+    test('uploads once per request id and answers with the result', () async {
+      final socketFuture = server.accepted.first;
+      uploader.start();
+      final socket = await socketFuture;
+      final frames = <DeviceChannelFrame>[];
+      socket.listen((raw) => frames.add(DeviceChannelFrame.decode(raw)!));
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+
+      String request(String id) => json.encode({
+            'v': 1,
+            't': 'upload_logs',
+            'id': id,
+            'd': {'request_id': id},
+          });
+      socket.add(request('r-1'));
+      socket.add(request('r-1'));
+      socket.add(request('bad'));
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+
+      expect(requests, ['r-1', 'bad']);
+      final results =
+          frames.where((f) => f.type == 'upload_logs_result').toList();
+      expect(results.map((f) => f.data?['request_id']), ['r-1', 'bad']);
+      expect(results.map((f) => f.data?['ok']), [true, false]);
+      expect(results.last.data?['error'], 'upload failed');
+    });
+  });
 }

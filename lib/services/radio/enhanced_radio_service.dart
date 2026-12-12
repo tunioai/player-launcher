@@ -15,6 +15,7 @@ import '../../utils/platform_info.dart';
 import '../api_endpoint.dart';
 import '../api_service.dart';
 import '../device_channel/device_channel_client.dart';
+import '../diagnostics/spot_diagnostics.dart';
 import '../audio_service.dart';
 import '../failover_reporting_service.dart';
 import '../failover_service.dart';
@@ -264,6 +265,9 @@ final class EnhancedRadioService implements IRadioService {
       pin: pin,
       deviceId: PlatformInfo.deviceUuid,
       appVersion: PlatformInfo.appVersion,
+      diagnostics: () => SpotDiagnostics.instance.helloDiagnostics,
+      onUploadLogs: (requestId) => SpotDiagnostics.instance
+          .uploadLogs(reason: 'request', requestId: requestId),
       extraHeaders: {
         'User-Agent': PlatformInfo.userAgent,
         'X-Platform': PlatformInfo.platform,

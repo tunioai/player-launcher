@@ -1,6 +1,6 @@
 import 'dart:convert';
 
-enum FailoverEventDirection { failover, restore, streamSwitch }
+enum FailoverEventDirection { failover, restore, streamSwitch, info }
 
 class FailoverEvent {
   final String id;

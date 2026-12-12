@@ -7,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 
 import 'core/dependency_injection.dart';
 import 'core/service_locator.dart';
+import 'services/diagnostics/spot_diagnostics.dart';
 import 'services/now_playing.dart';
 import 'services/stream_type.dart';
 import 'services/desktop_lifecycle_service.dart';
@@ -33,11 +34,18 @@ void main(List<String> arguments) {
     // Framework (build/layout/paint) errors.
     FlutterError.onError = (details) {
       Logger.error('Flutter error', 'crash', details.exception, details.stack);
+      // Layout overflows are cosmetic; anything else is worth a report on the
+      // next start.
+      if (!details.toString().contains('overflowed')) {
+        SpotDiagnostics.recordCrash(
+            'FlutterError', details.exception, details.stack);
+      }
       FlutterError.presentError(details);
     };
     // Uncaught errors bubbling up to the engine (async gaps, platform channels).
     WidgetsBinding.instance.platformDispatcher.onError = (error, stack) {
       Logger.error('Uncaught async error', 'crash', error, stack);
+      SpotDiagnostics.recordCrash('PlatformDispatcher', error, stack);
       return true;
     };
 
@@ -65,6 +73,12 @@ void main(List<String> arguments) {
     try {
       await ServiceLocator.initialize(cliArgs: cliArgs);
       Logger.info('Application services initialized successfully');
+      SpotDiagnostics.instance.attach(
+        storage: di.storageService,
+        reporting: di.failoverReportingService,
+        api: di.apiService,
+      );
+      SpotDiagnostics.instance.onAppStart().ignore();
     } catch (e, stackTrace) {
       Logger.error('Failed to initialize services', 'startup', e, stackTrace);
       rethrow;
@@ -78,24 +92,20 @@ void main(List<String> arguments) {
     runApp(const TunioApp());
   }, (error, stack) {
     Logger.error('Uncaught zone error', 'crash', error, stack);
+    SpotDiagnostics.recordCrash('Zone', error, stack);
   });
 }
 
 /// Opens the persistent log file under the platform app-support directory
-/// (Windows: %APPDATA%\Tunio AI\Tunio Spot\logs\tunio.log). Never throws.
+/// (Windows: %APPDATA%\Tunio AI\Tunio Spot\logs\tunio.log; Android:
+/// files/logs/tunio.log, next to the native log). Every level is kept, in
+/// 4 rotating files of 1 MB. Never throws.
 Future<void> _initializeCrashLogging() async {
-  // Verbose persists the full debug/info stream to disk; default keeps only
-  // warnings/errors so we don't hammer the filesystem. Toggle at runtime with
-  // TUNIO_VERBOSE=1 or at build time with --dart-define=VERBOSE_LOG=true.
-  const verboseCompiled = bool.fromEnvironment('VERBOSE_LOG');
-  final envVerbose = Platform.environment['TUNIO_VERBOSE'] == '1';
-  final verbose = verboseCompiled || envVerbose;
   try {
     final supportDir = await getApplicationSupportDirectory();
     await Logger.initializeFileLogging(
-        '${supportDir.path}${Platform.pathSeparator}logs',
-        verbose: verbose);
-    Logger.info('Log: ${Logger.logFilePath} verbose=$verbose', 'startup');
+        '${supportDir.path}${Platform.pathSeparator}logs');
+    Logger.info('Log: ${Logger.logFilePath}', 'startup');
   } catch (e) {
     // ignore: avoid_print
     print('Failed to initialize crash logging: $e');

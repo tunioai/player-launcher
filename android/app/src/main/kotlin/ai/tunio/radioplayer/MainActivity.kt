@@ -25,12 +25,32 @@ class MainActivity: AudioServiceActivity() {
     private val CHANNEL = "com.example.tunio_radio_player/autostart"
     private val VISUALIZER_CHANNEL = "ai.tunio/visualizer"
     private val UPDATER_CHANNEL = "ai.tunio/updater"
+    private val DIAGNOSTICS_CHANNEL = "ai.tunio/diagnostics"
     
     override fun onCreate(savedInstanceState: Bundle?) {
+        SpotDiagnostics.init(applicationContext)
+        if (SpotDiagnostics.launchSource == null) {
+            SpotDiagnostics.launchSource = describeLaunch(intent)
+        }
+        SpotDiagnostics.i("MainActivity", "onCreate launch=${describeLaunch(intent)}")
         LegacyRootTrust.installIfNeeded(applicationContext)
         super.onCreate(savedInstanceState)
         
         handleAutoStart()
+        SpotDiagnostics.scheduleWebViewProbe(this)
+    }
+
+    private fun describeLaunch(intent: Intent?): String {
+        if (intent == null) return "unknown"
+        return when {
+            intent.getBooleanExtra("boot_start", false) -> "boot"
+            intent.getBooleanExtra("service_start", false) -> "service"
+            intent.getBooleanExtra("auto_start", false) -> "auto_start"
+            intent.hasCategory(Intent.CATEGORY_HOME) -> "home"
+            intent.hasCategory(Intent.CATEGORY_LAUNCHER) ||
+                intent.hasCategory(Intent.CATEGORY_LEANBACK_LAUNCHER) -> "launcher"
+            else -> intent.action ?: "unknown"
+        }
     }
     
     override fun onNewIntent(intent: Intent) {
@@ -166,7 +186,7 @@ class MainActivity: AudioServiceActivity() {
                     result.success(null)
                 }
                 "closeVisualizer" -> {
-                    VisualizerController.close()
+                    VisualizerController.close(call.argument<String>("cause"))
                     result.success(null)
                 }
                 "getScreenCacheInfo" -> {
@@ -215,6 +235,34 @@ class MainActivity: AudioServiceActivity() {
                 else -> result.notImplemented()
             }
         }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, DIAGNOSTICS_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                val appContext = applicationContext
+                val work: (() -> Any?)? = when (call.method) {
+                    "getDeviceFacts" -> { -> SpotDiagnostics.collectDeviceFacts(appContext) }
+                    "getStartInfo" -> { -> SpotDiagnostics.startInfo(appContext) }
+                    "captureLogcat" -> { -> SpotDiagnostics.captureLogcat() }
+                    else -> null
+                }
+                if (work == null) {
+                    result.notImplemented()
+                    return@setMethodCallHandler
+                }
+                Thread {
+                    val value = try {
+                        Result.success(work())
+                    } catch (error: Throwable) {
+                        Result.failure(error)
+                    }
+                    runOnUiThread {
+                        value.fold(
+                            onSuccess = { result.success(it) },
+                            onFailure = { result.error("DIAGNOSTICS_FAILED", it.message, null) },
+                        )
+                    }
+                }.apply { name = "spot-diagnostics" }.start()
+            }
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, UPDATER_CHANNEL)
             .setMethodCallHandler { call, result ->

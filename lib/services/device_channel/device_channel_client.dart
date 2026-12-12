@@ -5,6 +5,10 @@ import '../../utils/logger.dart';
 import 'device_channel_protocol.dart';
 
 typedef SpotHandler = Future<void> Function(Map<String, dynamic> body);
+
+/// Uploads the device's logs for a server request; resolves to null on
+/// success or to the error to report.
+typedef UploadLogsHandler = Future<String?> Function(String requestId);
 typedef SocketConnector = Future<WebSocket> Function(
     Uri url, Map<String, String> headers);
 
@@ -23,6 +27,9 @@ final class DeviceChannelClient {
   final String appVersion;
   final Map<String, String> extraHeaders;
   final SpotHandler onSpot;
+  final UploadLogsHandler? onUploadLogs;
+  final Map<String, dynamic>? Function()? diagnostics;
+  final List<String> _handledUploadRequests = <String>[];
   final ReconnectBackoff _backoff;
   final SocketConnector _connect;
   final SpotSequenceGuard _sequence = SpotSequenceGuard();
@@ -47,6 +54,8 @@ final class DeviceChannelClient {
     required this.deviceId,
     required this.appVersion,
     required this.onSpot,
+    this.onUploadLogs,
+    this.diagnostics,
     this.extraHeaders = const {},
     ReconnectBackoff? backoff,
     SocketConnector? connector,
@@ -151,7 +160,14 @@ final class DeviceChannelClient {
     _setConnected(true);
     Logger.info('Channel connected to $url', _tag);
 
-    _send(helloFrame(deviceId: deviceId, version: appVersion));
+    _send(helloFrame(
+      deviceId: deviceId,
+      version: appVersion,
+      capabilities: onUploadLogs == null
+          ? const ['playback', 'volume']
+          : const ['playback', 'volume', 'upload_logs'],
+      diagnostics: _helloDiagnostics(),
+    ));
     // A new connection is a new session to the server: it knows nothing yet.
     final playing = _playing;
     if (playing != null) _send(stateFrame(playing: playing));
@@ -185,6 +201,10 @@ final class DeviceChannelClient {
       Logger.warning('Unparseable channel frame', _tag);
       return;
     }
+    if (frame.type == 'upload_logs') {
+      _handleUploadLogs(frame);
+      return;
+    }
     if (frame.type != 'spot') return;
     if (!_sequence.accept(frame.seq)) {
       Logger.debug(
@@ -198,6 +218,41 @@ final class DeviceChannelClient {
     } catch (error) {
       Logger.error('Applying a spot frame failed: $error', _tag);
     }
+  }
+
+  Map<String, dynamic>? _helloDiagnostics() {
+    try {
+      return diagnostics?.call();
+    } catch (error) {
+      Logger.warning('Hello diagnostics unavailable: $error', _tag);
+      return null;
+    }
+  }
+
+  void _handleUploadLogs(DeviceChannelFrame frame) {
+    final handler = onUploadLogs;
+    final requested = frame.data?['request_id'];
+    final requestId =
+        requested is String && requested.isNotEmpty ? requested : frame.id;
+    if (handler == null || requestId == null || requestId.isEmpty) return;
+    // The server may deliver a request twice across a reconnect.
+    if (_handledUploadRequests.contains(requestId)) {
+      Logger.info('Log upload $requestId already handled', _tag);
+      return;
+    }
+    _handledUploadRequests.add(requestId);
+    if (_handledUploadRequests.length > 20) _handledUploadRequests.removeAt(0);
+    Logger.info('Server asked for logs ($requestId)', _tag);
+    _unawaited(() async {
+      String? error;
+      try {
+        error = await handler(requestId);
+      } catch (e) {
+        error = e.toString();
+      }
+      _send(uploadLogsResultFrame(
+          requestId: requestId, ok: error == null, error: error));
+    }());
   }
 
   void _send(String text) {
