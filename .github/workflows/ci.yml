@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [ main, develop, fix/windows-scheduled-startup, fix/credential-store-prefs-corruption ]
+    branches: [ main, develop, fix/windows-scheduled-startup, fix/credential-store-prefs-corruption, feat/windows-installer ]
   pull_request:
     branches: [ main, develop ]
 
@@ -12,7 +12,8 @@ on:
 env:
   ARTIFACT_BRANCHES: >-
     ["refs/heads/fix/windows-scheduled-startup",
-     "refs/heads/fix/credential-store-prefs-corruption"]
+     "refs/heads/fix/credential-store-prefs-corruption",
+     "refs/heads/feat/windows-installer"]
 
 jobs:
   test:
@@ -127,6 +128,11 @@ jobs:
       run: Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath build/windows/x64/runner/tunio-spot-windows-x64.zip
       shell: powershell
 
+    - name: Build Windows x64 installer
+      if: ${{ contains(fromJSON(env.ARTIFACT_BRANCHES), github.ref) }}
+      run: windows\installer\build.ps1
+      shell: powershell
+
     - name: Upload Windows x64 artifact
       if: ${{ contains(fromJSON(env.ARTIFACT_BRANCHES), github.ref) }}
       uses: actions/upload-artifact@v4
@@ -134,7 +140,9 @@ jobs:
         # Static: a branch name would be more descriptive but upload-artifact
         # rejects the "/" in ours, and expressions have no string replace.
         name: windows-x64-build
-        path: build/windows/x64/runner/tunio-spot-windows-x64.zip
+        path: |
+          build/windows/x64/runner/tunio-spot-windows-x64.zip
+          build/windows/installer/TunioSpot-Setup-*.exe
 
   build-test-macos:
     name: Build Test macOS

@@ -278,17 +278,25 @@ jobs:
         dir build\windows\x64\runner\Release
       shell: cmd
       
+    # The archive is written outside Release so the installer, packed from
+    # Release next, does not carry a copy of it.
     - name: Create Windows x64 archive
       run: |
-        cd build/windows/x64/runner/Release
-        Compress-Archive -Path * -DestinationPath tunio-spot-windows-x64.zip
+        Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath build/windows/x64/runner/tunio-spot-windows-x64.zip
       shell: powershell
-        
+
+    # Inno Setup comes with the windows-2022 image.
+    - name: Build Windows x64 installer
+      run: windows\installer\build.ps1
+      shell: powershell
+
     - name: Upload Windows x64 artifacts
       uses: actions/upload-artifact@v4
       with:
         name: windows-x64-builds
-        path: build/windows/x64/runner/Release/tunio-spot-windows-x64.zip
+        path: |
+          build/windows/x64/runner/tunio-spot-windows-x64.zip
+          build/windows/installer/TunioSpot-Setup-*.exe
         
   create-release:
     name: Create Release
@@ -362,7 +370,8 @@ jobs:
           - **app-rustore-release.aab** - Android App Bundle for RuStore upload (when the RuStore key is configured)
           - **app-standalone-release.apk** - Standalone APK with in-app self-update
           - **tunio-spot-macos.tar.gz** - macOS application
-          - **tunio-spot-windows-x64.zip** - Windows application (64-bit)
+          - **TunioSpot-Setup-*.exe** - Windows installer (64-bit)
+          - **tunio-spot-windows-x64.zip** - Windows application (64-bit), portable
           
           ### Installation instructions:
           
@@ -375,8 +384,10 @@ jobs:
           - Extract archive and move application to Applications folder
           
           #### Windows:
-          - Extract ZIP archive and run tunio_spot.exe
-          - Requires 64-bit Windows system
+          - Run TunioSpot-Setup-*.exe; installing over an older version upgrades it and keeps the settings
+          - Silent install for remote rollouts: `TunioSpot-Setup-<version>.exe /VERYSILENT`
+          - Portable: extract the ZIP archive and run tunio_spot.exe
+          - Requires 64-bit Windows 10 or later
           
           ---
           
@@ -387,7 +398,8 @@ jobs:
           ./android-builds/bundle/rustoreRelease/app-rustore-release.aab
           ./android-builds/flutter-apk/app-standalone-release.apk
           ./macos-builds/tunio-spot-macos.tar.gz
-          ./windows-x64-builds/tunio-spot-windows-x64.zip
+          ./windows-x64-builds/x64/runner/tunio-spot-windows-x64.zip
+          ./windows-x64-builds/installer/TunioSpot-Setup-*.exe
         draft: false
         prerelease: false
       env:
