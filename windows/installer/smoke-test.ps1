@@ -46,7 +46,9 @@ Check (PlayerRunning) 'player started again after the upgrade'
 
 # The uninstaller hands over to a copy of itself in %TEMP% and returns at once.
 Run "$app\unins000.exe" "$env:TEMP\spot-uninstall.log"
-for ($i = 0; $i -lt 30 -and (Test-Path $uninstallKey); $i++) { Start-Sleep 1 }
+for ($i = 0; $i -lt 30 -and ((Test-Path $uninstallKey) -or (Test-Path $exe)); $i++) { Start-Sleep 1 }
+# The uninstaller exits a moment after its last step.
+for ($i = 0; $i -lt 30 -and (Get-Process unins000, '_iu*' -ErrorAction SilentlyContinue); $i++) { Start-Sleep 1 }
 Check (-not (Test-Path $exe)) 'uninstall removed the player'
 Check (-not (Get-Process tunio_spot -ErrorAction SilentlyContinue)) 'uninstall stopped the player'
 Check ($null -eq (Get-ItemProperty $runKey -ErrorAction SilentlyContinue).TunioSpot) 'uninstall removed launch at sign-in'
