@@ -291,6 +291,7 @@ jobs:
       shell: powershell
 
     - name: Install, upgrade and uninstall the installer
+      timeout-minutes: 20
       run: windows\installer\smoke-test.ps1 (Get-Item build\windows\installer\TunioSpot-Setup-*.exe).FullName
       shell: powershell
 

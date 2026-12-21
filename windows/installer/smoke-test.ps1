@@ -15,7 +15,9 @@ function Check($ok, $what) {
 }
 
 function Run($file, $log) {
-  $p = Start-Process $file -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log" -Wait -PassThru
+  # Not -Wait: it also waits for the player the setup starts, which never exits.
+  $p = Start-Process $file -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log" -PassThru
+  if (-not $p.WaitForExit(600000)) { Get-Content $log -ErrorAction SilentlyContinue | Write-Host; throw "FAIL: $file still running after 10 minutes" }
   if ($p.ExitCode -ne 0) { Get-Content $log -ErrorAction SilentlyContinue | Write-Host; throw "FAIL: $file exited with $($p.ExitCode)" }
 }
 
