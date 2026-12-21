@@ -290,6 +290,10 @@ jobs:
       run: windows\installer\build.ps1
       shell: powershell
 
+    - name: Install, upgrade and uninstall the installer
+      run: windows\installer\smoke-test.ps1 (Get-Item build\windows\installer\TunioSpot-Setup-*.exe).FullName
+      shell: powershell
+
     - name: Upload Windows x64 artifacts
       uses: actions/upload-artifact@v4
       with:
