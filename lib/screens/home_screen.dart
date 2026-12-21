@@ -29,6 +29,7 @@ import '../services/stream_type.dart';
 import '../widgets/code_input_widget.dart';
 import '../widgets/settings_dialog.dart';
 import '../widgets/status_indicator.dart';
+import '../utils/connection_error_text.dart';
 import '../utils/logger.dart';
 import '../utils/platform_info.dart';
 import '../main.dart' show TunioColors;
@@ -673,7 +674,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       },
       (error) {
         Logger.error('HomeScreen: Connection failed: $error');
-        _showError(error);
+        _showError(_connectionErrorText(error));
       },
     );
   }
@@ -1529,6 +1530,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     );
   }
 
+  String _connectionErrorText(String error) => connectionErrorText(error,
+      isWindows: defaultTargetPlatform == TargetPlatform.windows);
+
   void _showError(String message) {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
@@ -1671,7 +1675,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       (error) {
         Logger.error('HomeScreen: Reconnect failed: $error');
         if (error != 'No stored token available') {
-          _showError(error);
+          _showError(_connectionErrorText(error));
         }
       },
     );
@@ -1723,7 +1727,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       RadioStateFailover(:final audioState) =>
         'Failover: ${audioState.displayMessage}',
       RadioStateError(:final message, :final attemptCount) =>
-        'Error: $message (attempt $attemptCount)',
+        'Error: ${_connectionErrorText(message)} '
+            '(attempt $attemptCount)',
     };
   }
 

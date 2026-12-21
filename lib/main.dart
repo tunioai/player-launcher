@@ -91,10 +91,24 @@ void main(List<String> arguments) {
 
     runApp(const TunioApp());
   }, (error, stack) {
+    if (_isJustAudioDisposeRace(error)) {
+      Logger.warning('just_audio: platform switch outlived a disposed player '
+          '(harmless, the player is replaced): $error');
+      return;
+    }
     Logger.error('Uncaught zone error', 'crash', error, stack);
     SpotDiagnostics.recordCrash('Zone', error, stack);
   });
 }
+
+/// just_audio 0.9 returns its own pending platform future when the player is
+/// disposed mid-switch (`if (_disposed) return _platform;` inside the future
+/// that becomes `_platform`). It surfaces here on every WinRT player reset
+/// during a load, after the old player is already gone.
+bool _isJustAudioDisposeRace(Object error) =>
+    error is ArgumentError &&
+    error.toString().contains('Cannot complete a future with itself') &&
+    error.toString().contains('AudioPlayerPlatform');
 
 /// Opens the persistent log file under the platform app-support directory
 /// (Windows: %APPDATA%\Tunio AI\Tunio Spot\logs\tunio.log; Android:
