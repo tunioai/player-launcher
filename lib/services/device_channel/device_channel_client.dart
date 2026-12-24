@@ -16,6 +16,17 @@ final class DeviceChannelClient {
   static const String _tag = 'DeviceChannel';
   static const Duration pingInterval = Duration(seconds: 20);
 
+  /// A connect or a close that has not finished by then never will: the
+  /// loop waits on both, and a hung one kept boxes off the channel for hours
+  /// with nothing else telling them so (2026-12-24).
+  static const Duration connectTimeout = Duration(seconds: 20);
+  static const Duration closeTimeout = Duration(seconds: 5);
+
+  /// The server sends a tick every 30 s to a client that asks for it. Once one
+  /// has arrived, this long without any frame means the other end is gone,
+  /// whatever the socket says, and the channel is opened again.
+  static const Duration defaultQuietLimit = Duration(seconds: 100);
+
   /// How long silence lasts before it is reported. The player passes through
   /// paused and idle for a moment between failover tracks and on a restore,
   /// and each blip would show the point as stopped in the control panel.
@@ -35,6 +46,7 @@ final class DeviceChannelClient {
   final SpotSequenceGuard _sequence = SpotSequenceGuard();
   final StreamController<bool> _connection = StreamController<bool>.broadcast();
   final Duration _silenceDelay;
+  final Duration _quietLimit;
 
   WebSocket? _socket;
   StreamSubscription<dynamic>? _subscription;
@@ -42,6 +54,12 @@ final class DeviceChannelClient {
   Completer<void>? _reconnectWait;
   bool _running = false;
   bool _connected = false;
+
+  /// When the server last said anything, and whether it ticks at all: a
+  /// server from before ticks is never judged by their absence.
+  DateTime _lastHeard = DateTime.now();
+  bool _serverTicks = false;
+  Timer? _quietWatch;
 
   /// Whether the point sounds, as last reported: sent on every change and
   /// again after each (re)connect. Null until the first report.
@@ -60,9 +78,11 @@ final class DeviceChannelClient {
     ReconnectBackoff? backoff,
     SocketConnector? connector,
     Duration silenceDelay = defaultSilenceDelay,
+    Duration quietLimit = defaultQuietLimit,
   })  : _backoff = backoff ?? ReconnectBackoff(),
         _connect = connector ?? _defaultConnector,
-        _silenceDelay = silenceDelay;
+        _silenceDelay = silenceDelay,
+        _quietLimit = quietLimit;
 
   static Future<WebSocket> _defaultConnector(
       Uri url, Map<String, String> headers) {
@@ -104,6 +124,8 @@ final class DeviceChannelClient {
 
   Future<void> stop() async {
     _running = false;
+    _quietWatch?.cancel();
+    _quietWatch = null;
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
     _silenceTimer?.cancel();
@@ -143,7 +165,12 @@ final class DeviceChannelClient {
 
     final WebSocket socket;
     try {
-      socket = await _connect(url, headers);
+      final pending = _connect(url, headers);
+      socket = await pending.timeout(connectTimeout, onTimeout: () {
+        // A socket that opens after all is closed rather than leaked.
+        pending.then((late) => late.close()).catchError((Object _) {});
+        throw TimeoutException('Channel connect', connectTimeout);
+      });
     } catch (error) {
       Logger.warning('Channel connect failed: $error', _tag);
       return false;
@@ -164,8 +191,8 @@ final class DeviceChannelClient {
       deviceId: deviceId,
       version: appVersion,
       capabilities: onUploadLogs == null
-          ? const ['playback', 'volume']
-          : const ['playback', 'volume', 'upload_logs'],
+          ? const ['playback', 'volume', 'tick']
+          : const ['playback', 'volume', 'upload_logs', 'tick'],
       diagnostics: _helloDiagnostics(),
     ));
     // A new connection is a new session to the server: it knows nothing yet.
@@ -173,8 +200,20 @@ final class DeviceChannelClient {
     if (playing != null) _send(stateFrame(playing: playing));
 
     final closed = Completer<void>();
+    _lastHeard = DateTime.now();
+    _serverTicks = false;
+    _quietWatch?.cancel();
+    _quietWatch = Timer.periodic(_quietLimit ~/ 4, (_) {
+      if (!_serverTicks || closed.isCompleted) return;
+      final quiet = DateTime.now().difference(_lastHeard);
+      if (quiet < _quietLimit) return;
+      Logger.warning(
+          'Channel quiet for ${quiet.inSeconds}s - reconnecting', _tag);
+      closed.complete();
+    });
     _subscription = socket.listen(
       (dynamic message) {
+        _lastHeard = DateTime.now();
         if (message is String) {
           _unawaited(_handleText(message));
         }
@@ -189,6 +228,8 @@ final class DeviceChannelClient {
     );
 
     await closed.future;
+    _quietWatch?.cancel();
+    _quietWatch = null;
     final code = socket.closeCode;
     Logger.warning('Channel closed (code ${code ?? '-'})', _tag);
     await _closeSocket();
@@ -199,6 +240,10 @@ final class DeviceChannelClient {
     final frame = DeviceChannelFrame.decode(raw);
     if (frame == null) {
       Logger.warning('Unparseable channel frame', _tag);
+      return;
+    }
+    if (frame.type == 'tick') {
+      _serverTicks = true;
       return;
     }
     if (frame.type == 'upload_logs') {
@@ -293,7 +338,7 @@ final class DeviceChannelClient {
     _socket = null;
     if (socket != null) {
       try {
-        await socket.close(WebSocketStatus.normalClosure);
+        await socket.close(WebSocketStatus.normalClosure).timeout(closeTimeout);
       } catch (_) {}
     }
   }

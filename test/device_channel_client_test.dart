@@ -136,6 +136,66 @@ void main() {
     await sockets.cancel();
   });
 
+  group('liveness', () {
+    DeviceChannelClient quietClient() => DeviceChannelClient(
+          url: server.url,
+          pin: '123456',
+          deviceId: 'test-device',
+          appVersion: '0.0.0+1',
+          onSpot: (body) async => applied.add(body),
+          backoff: ReconnectBackoff(
+            random: Random(1),
+            base: const Duration(milliseconds: 20),
+            cap: const Duration(milliseconds: 40),
+            jitterMs: 0,
+          ),
+          quietLimit: const Duration(milliseconds: 200),
+        );
+    const tick = '{"v":1,"t":"tick"}';
+
+    test('asks the server for ticks in hello', () async {
+      final socketFuture = server.accepted.first;
+      client.start();
+      final hello = DeviceChannelFrame.decode(
+          await (await socketFuture).first as String)!;
+      expect(hello.data?['capabilities'], contains('tick'));
+    });
+
+    test('a ticking server gone quiet is left and the channel opened again',
+        () async {
+      await client.dispose();
+      client = quietClient();
+      final sockets = StreamIterator(server.accepted);
+      client.start();
+      await sockets.moveNext();
+      final first = sockets.current;
+      _drained(first);
+      first.add(tick);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(client.isConnected, isTrue);
+
+      // The socket stays open but nothing more arrives.
+      final reopened = await sockets
+          .moveNext()
+          .timeout(const Duration(seconds: 2), onTimeout: () => false);
+      expect(reopened, isTrue);
+      expect(server.handshakes.length, 2);
+      await sockets.cancel();
+    });
+
+    test('a server that never ticks is not judged by silence', () async {
+      await client.dispose();
+      client = quietClient();
+      final socketFuture = server.accepted.first;
+      client.start();
+      _drained(await socketFuture);
+
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+      expect(client.isConnected, isTrue);
+      expect(server.handshakes.length, 1);
+    });
+  });
+
   test('stop keeps the channel down', () async {
     client.start();
     await server.accepted.first;
